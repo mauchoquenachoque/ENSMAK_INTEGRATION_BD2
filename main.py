@@ -1,6 +1,6 @@
 """
 main.py — SecOps Universal Monitor API v5.0
-Autenticación: email + bcrypt (local).
+Autenticación: email + bcrypt (local) + Google OAuth2.
 """
 
 import os
@@ -12,6 +12,7 @@ from dotenv import load_dotenv
 from fastapi import Body, Depends, FastAPI, Form, HTTPException, Request, status
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.sessions import SessionMiddleware
 
 from auth import (SESIONES_ACTIVAS, agregar_conexion, crear_token_sesion,
                   eliminar_conexion, obtener_conexion, obtener_sesion_actual,
@@ -19,6 +20,7 @@ from auth import (SESIONES_ACTIVAS, agregar_conexion, crear_token_sesion,
 from config import settings
 from database_manager import DatabaseFactory
 from db_usuarios import (autenticar_usuario, init_db, registrar_usuario)
+from oauth_google import oauth, get_google_user_info
 
 load_dotenv()
 MASKING_SERVICE_URL = os.getenv("MASKING_SERVICE_URL", "http://localhost:8001")
@@ -33,6 +35,9 @@ app = FastAPI(
     description="SecOps Universal Monitor — Autenticación Real + Multi-DB",
     version="5.0.0",
 )
+
+# Middleware de sesión para OAuth2
+app.add_middleware(SessionMiddleware, secret_key=os.getenv("SESSION_SECRET_KEY", os.urandom(32).hex()))
 
 os.makedirs("static", exist_ok=True)
 
@@ -122,6 +127,55 @@ async def logout(request: Request):
     response = JSONResponse({"message": "Sesión cerrada."})
     response.delete_cookie("session_token")
     return response
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# AUTH — GOOGLE OAUTH2
+# ─────────────────────────────────────────────────────────────────────────────
+
+@app.get("/auth/google/login", tags=["Auth"])
+async def google_login(request: Request):
+    """Redirige al usuario a Google para autenticación."""
+    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback")
+    return await oauth.google.authorize_redirect(request, redirect_uri)
+
+
+@app.get("/auth/google/callback", tags=["Auth"])
+async def google_callback(request: Request):
+    """Callback de Google después de la autenticación."""
+    try:
+        token = await oauth.google.authorize_access_token(request)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Error en autenticación Google: {str(e)}")
+    
+    user_info = token.get('userinfo')
+    if not user_info:
+        raise HTTPException(status_code=400, detail="No se pudo obtener información del usuario de Google.")
+    
+    nombre = user_info.get('name', 'Usuario Google')
+    correo = user_info.get('email', '')
+    
+    if not correo:
+        raise HTTPException(status_code=400, detail="No se pudo obtener el correo de Google.")
+    
+    # Registrar usuario si no existe (auto-registro con Google)
+    try:
+        registrar_usuario(nombre, correo, os.urandom(16).hex(), proveedor="google")
+    except ValueError:
+        pass  # El usuario ya existe, continuar
+    
+    # Crear sesión
+    session_token = crear_token_sesion(nombre, correo, "google")
+    response = RedirectResponse(url="/", status_code=status.HTTP_302_FOUND)
+    response.set_cookie(key="session_token", value=session_token, httponly=True, samesite="lax", secure=_COOKIE_SECURE)
+    return response
+
+
+@app.get("/api/auth/google/url", tags=["Auth"])
+async def get_google_auth_url():
+    """Retorna la URL de autorización de Google."""
+    redirect_uri = os.getenv("GOOGLE_REDIRECT_URI", "http://localhost:8000/auth/google/callback")
+    return {"url": f"https://accounts.google.com/o/oauth2/v2/auth?client_id={os.getenv('GOOGLE_CLIENT_ID')}&redirect_uri={redirect_uri}&response_type=code&scope=openid+email+profile"}
 
 
 @app.get("/api/auth/me", tags=["Auth"])

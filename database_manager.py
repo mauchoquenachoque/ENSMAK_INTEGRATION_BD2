@@ -201,7 +201,8 @@ class RedisDB(BaseDeDatos):
         port = int(self.credenciales.get('port', 6379))
         password = self.credenciales.get('password') or None
         
-        use_ssl = self.credenciales.get('ssl', False) or '.redis.io' in host or port == 6380
+        ssl_ports = [6380, 18812, 18813]
+        use_ssl = self.credenciales.get('ssl', False) or port in ssl_ports
         
         return redis.Redis(
             host=host,
